@@ -1,95 +1,319 @@
-"""
-PlantCare AI research prototype.
-
-Run from the project directory:
-    streamlit run app.py
-
-Requires:
-    modules/prediction.py
-    modules/safety.py
-    data/disease_information.csv
-    data/treatment_database.csv
-"""
-import html
-import sys
-from datetime import datetime
-from pathlib import Path
-
-import streamlit as st
-
-# Resolve project root.
-if "__file__" in globals():
-    APP_DIR = Path(__file__).resolve().parent
-else:
-    APP_DIR = Path("/content/drive/MyDrive/leafproject/plantcare_ai")
-
-if not APP_DIR.exists():
-    raise FileNotFoundError(f"PlantCare AI project folder was not found: {APP_DIR}")
-
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
-
-st.set_page_config(
-    page_title="PlantCare AI",
-    page_icon="🌿",
-    layout="wide",
-    initial_sidebar_state="auto",
+        word-break: normal;
+      }
+      img { max-width: 100%; height: auto; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-required_files = [
-    APP_DIR / "modules" / "prediction.py",
-    APP_DIR / "modules" / "safety.py",
+DEFAULTS = {
+    "page": "Home",
+    "history": [],
+    "latest": None,
+    "region": "India",
+    "show_details": False,
+    "upload_key": 0,
+}
+for key, value in DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+PAGES = [
+    "Home",
+    "Check a Leaf",
+    "Disease Library",
+    "Treatment Information",
+    "History",
+    "About & Research",
 ]
-missing_files = [str(path) for path in required_files if not path.is_file()]
-if missing_files:
-    st.error("Required project files are missing:")
-    for path in missing_files:
-        st.code(path)
-    st.stop()
 
-try:
-    from modules import prediction, safety
-except Exception as exc:
-    st.error("Could not import PlantCare AI modules.")
-    st.exception(exc)
-    st.stop()
 
-DATA_DIR = APP_DIR / "data"
-DISEASE_CSV = DATA_DIR / "disease_information.csv"
-TREATMENT_CSV = DATA_DIR / "treatment_database.csv"
-MAX_HISTORY = 25
+@st.cache_resource(show_spinner="Loading trained DeiT-Small model...")
+def load_model():
+    return prediction.load_prediction_model()
 
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap');
 
-    :root {
-      --forest: #123d2d;
-      --forest-2: #1c6245;
-      --leaf: #6fa77b;
-      --sage: #e5eee3;
-      --cream: #f7f7f0;
-      --ink: #1b3025;
-      --muted: #6b7c70;
-      --line: #dfe8dc;
+@st.cache_data(show_spinner=False)
+def load_classes():
+    return list(prediction.load_class_names())
+
+
+@st.cache_data(show_spinner=False)
+def load_disease_rows():
+    return safety.load_rows(DISEASE_CSV)
+
+
+@st.cache_data(show_spinner=False)
+def load_treatment_rows():
+    return safety.load_rows(TREATMENT_CSV)
+
+
+def crop_of(class_name):
+    return str(class_name).partition("___")[0].replace("_", " ").strip()
+
+
+def pretty(class_name):
+    crop, separator, disease = str(class_name).partition("___")
+    crop = crop.replace("_", " ").strip()
+    disease = disease.replace("_", " ").strip()
+    return f"{crop} — {disease}" if separator else crop
+
+
+def get_crops(classes):
+    return sorted({crop_of(name) for name in classes})
+
+
+def page_header(title, description):
+    st.markdown(
+        f'<div class="heading">{html.escape(title)}</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f'<p class="muted">{html.escape(description)}</p>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="notice"><b>Research prototype:</b> '
+        'Predictions are not confirmed agricultural diagnoses. '
+        'Verify results with a qualified agricultural expert before taking action.</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def top_predictions(probabilities, class_names, indices=None, limit=3):
+    import numpy as np
+
+    values = np.asarray(probabilities, dtype=float).reshape(-1)
+    if len(values) != len(class_names):
+        raise ValueError(
+            f"Model returned {len(values)} scores for {len(class_names)} classes."
+        )
+    candidates = list(range(len(class_names))) if indices is None else list(indices)
+    if not candidates:
+        raise ValueError("No classes found for the selected plant.")
+
+    ranked = sorted(candidates, key=lambda index: values[index], reverse=True)[:limit]
+    return [
+        {
+            "rank": rank,
+            "class_name": class_names[index],
+            "confidence": float(values[index] * 100),
+        }
+        for rank, index in enumerate(ranked, 1)
+    ]
+
+
+def predict(image, selected_crop):
+    model, class_names = load_model()
+    output = prediction.predict_image(image, model, class_names)
+
+    if not isinstance(output, dict) or "probabilities" not in output:
+        raise ValueError("prediction.py must return a dict containing 'probabilities'.")
+
+    probabilities = output["probabilities"]
+    overall = top_predictions(probabilities, class_names)
+
+    crop_indices = [
+        index for index, name in enumerate(class_names)
+        if crop_of(name).casefold() == selected_crop.casefold()
+    ]
+    restricted = top_predictions(probabilities, class_names, crop_indices)
+    return restricted, overall
+
+
+def run_analysis(image, filename, crop, quality):
+    try:
+        with st.spinner("Analysing image with the trained Vision Transformer..."):
+            restricted, overall = predict(image, crop)
+
+        result = {
+            "filename": filename,
+            "crop": crop,
+            "predictions": restricted,
+            "overall": overall,
+            "quality": quality,
+            "time": datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
+        }
+        st.session_state.latest = result
+        st.session_state.show_details = False
+
+        thumbnail = image.copy()
+        thumbnail.thumbnail((220, 220))
+        st.session_state.history.append(
+            {
+                "filename": filename,
+                "crop": crop,
+                "predictions": restricted,
+                "overall": overall,
+                "time": result["time"],
+                "thumb": thumbnail,
+            }
+        )
+        st.session_state.history = st.session_state.history[-MAX_HISTORY:]
+        st.success("Analysis completed.")
+    except Exception as exc:
+        st.error(f"Prediction failed: {exc}")
+        st.exception(exc)
+
+
+def disease_info(class_name):        word-break: normal;
+      }
+      img { max-width: 100%; height: auto; }
     }
-    html, body, [class*="css"] { font-family: 'DM Sans', sans-serif; }
-    .stApp { background: radial-gradient(ellipse at 92% 0%, #e8f1e5 0, transparent 30%), var(--cream); color: var(--ink); }
-    .block-container { max-width: 1480px; padding: 1.5rem 2.3rem 3rem; }
-    h1,h2,h3 { font-family: 'Manrope', sans-serif; letter-spacing: -.035em; color: var(--forest); }
-    h2 { font-weight: 800; margin-top: 1.35rem; }
-    h3 { font-weight: 750; }
-    p { line-height: 1.7; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-    /* Sidebar: quiet, premium navigation */
-    section[data-testid="stSidebar"] { background: linear-gradient(165deg, #102f25 0%, #174b36 58%, #1d6546 100%); min-width: 285px; }
-    section[data-testid="stSidebar"] > div { padding: 1.25rem 1rem; }
-    section[data-testid="stSidebar"] * { color: #f5fbf5; }
-    section[data-testid="stSidebar"] hr { border-color: rgba(235,248,237,.2); margin: 1.2rem 0; }
-    section[data-testid="stSidebar"] [data-testid="stRadio"] > div { gap: .38rem; }
-    section[data-testid="stSidebar"] [data-testid="stRadio"] label { padding: .68rem .8rem; border-radius: 13px; transition: all .18s ease; font-weight: 650; min-height: 2.7rem; }
-    section[data-testid="stSidebar"] [data-testid="stRadio"] label:hover { background: rgba(255,255,255,.12); transform: translateX(2px); }
-    section[data-testid="stSidebar"] [data-testid="stRadio"] label p { font-size: .96rem !important; margin: 0; }
-    section[data-testid="stSidebar"] [data-testid="stRadio"] input { accent-color: #a9d7a9; }
-    section[data-testid="stSidebar"] [data-testid="stSelectbox"] label { font-weight: 700; }
+DEFAULTS = {
+    "page": "Home",
+    "history": [],
+    "latest": None,
+    "region": "India",
+    "show_details": False,
+    "upload_key": 0,
+}
+for key, value in DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+PAGES = [
+    "Home",
+    "Check a Leaf",
+    "Disease Library",
+    "Treatment Information",
+    "History",
+    "About & Research",
+]
+
+
+@st.cache_resource(show_spinner="Loading trained DeiT-Small model...")
+def load_model():
+    return prediction.load_prediction_model()
+
+
+@st.cache_data(show_spinner=False)
+def load_classes():
+    return list(prediction.load_class_names())
+
+
+@st.cache_data(show_spinner=False)
+def load_disease_rows():
+    return safety.load_rows(DISEASE_CSV)
+
+
+@st.cache_data(show_spinner=False)
+def load_treatment_rows():
+    return safety.load_rows(TREATMENT_CSV)
+
+
+def crop_of(class_name):
+    return str(class_name).partition("___")[0].replace("_", " ").strip()
+
+
+def pretty(class_name):
+    crop, separator, disease = str(class_name).partition("___")
+    crop = crop.replace("_", " ").strip()
+    disease = disease.replace("_", " ").strip()
+    return f"{crop} — {disease}" if separator else crop
+
+
+def get_crops(classes):
+    return sorted({crop_of(name) for name in classes})
+
+
+def page_header(title, description):
+    st.markdown(
+        f'<div class="heading">{html.escape(title)}</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f'<p class="muted">{html.escape(description)}</p>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="notice"><b>Research prototype:</b> '
+        'Predictions are not confirmed agricultural diagnoses. '
+        'Verify results with a qualified agricultural expert before taking action.</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def top_predictions(probabilities, class_names, indices=None, limit=3):
+    import numpy as np
+
+    values = np.asarray(probabilities, dtype=float).reshape(-1)
+    if len(values) != len(class_names):
+        raise ValueError(
+            f"Model returned {len(values)} scores for {len(class_names)} classes."
+        )
+    candidates = list(range(len(class_names))) if indices is None else list(indices)
+    if not candidates:
+        raise ValueError("No classes found for the selected plant.")
+
+    ranked = sorted(candidates, key=lambda index: values[index], reverse=True)[:limit]
+    return [
+        {
+            "rank": rank,
+            "class_name": class_names[index],
+            "confidence": float(values[index] * 100),
+        }
+        for rank, index in enumerate(ranked, 1)
+    ]
+
+
+def predict(image, selected_crop):
+    model, class_names = load_model()
+    output = prediction.predict_image(image, model, class_names)
+
+    if not isinstance(output, dict) or "probabilities" not in output:
+        raise ValueError("prediction.py must return a dict containing 'probabilities'.")
+
+    probabilities = output["probabilities"]
+    overall = top_predictions(probabilities, class_names)
+
+    crop_indices = [
+        index for index, name in enumerate(class_names)
+        if crop_of(name).casefold() == selected_crop.casefold()
+    ]
+    restricted = top_predictions(probabilities, class_names, crop_indices)
+    return restricted, overall
+
+
+def run_analysis(image, filename, crop, quality):
+    try:
+        with st.spinner("Analysing image with the trained Vision Transformer..."):
+            restricted, overall = predict(image, crop)
+
+        result = {
+            "filename": filename,
+            "crop": crop,
+            "predictions": restricted,
+            "overall": overall,
+            "quality": quality,
+            "time": datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
+        }
+        st.session_state.latest = result
+        st.session_state.show_details = False
+
+        thumbnail = image.copy()
+        thumbnail.thumbnail((220, 220))
+        st.session_state.history.append(
+            {
+                "filename": filename,
+                "crop": crop,
+                "predictions": restricted,
+                "overall": overall,
+                "time": result["time"],
+                "thumb": thumbnail,
+            }
+        )
+        st.session_state.history = st.session_state.history[-MAX_HISTORY:]
+        st.success("Analysis completed.")
+    except Exception as exc:
+        st.error(f"Prediction failed: {exc}")
+        st.exception(exc)
+
+
+def disease_info(class_name):
